@@ -18,16 +18,17 @@ class ReplayBuffer:
         self.size = 0
 
     def add(self, obs, act, rew, next_obs, done):
-        self.obs[self.ptr] = obs
-        self.act[self.ptr] = act
-        self.rew[self.ptr] = rew
-        self.next_obs[self.ptr] = next_obs
-        self.done[self.ptr] = done
-        if self.size < self.capacity:
-            self.size+=1
-        self.ptr += 1
-        if self.ptr == self.capacity:
-            self.ptr = 0
+        # Obs has shape (N,obs_dim), and I have to fill the buffer in N position, so use arange
+        # rew and done have shape (N,), so unsqueeze to get (N,1)
+        n=obs.shape[0]
+        idx = (self.ptr + torch.arange(n)) % self.capacity
+        self.obs[idx] = obs
+        self.act[idx] = act
+        self.rew[idx] = rew.unsqueeze(-1)
+        self.next_obs[idx] = next_obs
+        self.done[idx] = done.unsqueeze(-1)
+        self.ptr = (idx[-1] + 1) % self.capacity
+        self.size = min(self.size+n, self.capacity)
     
 
     def sample(self, batch_size):
@@ -81,6 +82,7 @@ class DDPG:
         self.act_optim = torch.optim.AdamW(self.actor.parameters(), lr=1e-3)
         self.cri_optim = torch.optim.AdamW(self.critic.parameters(), lr=1e-3)
         self.gamma = 0.99
+        self.device = device
 
     # Here also no_grad because we don't call backward on this... So we don't waste memory
     # ALSO (the important problem), we use this get_action() to get the action, and then we will save it in the buffer, so we will have a graph into the buffer. This act here will have connctions
@@ -117,6 +119,14 @@ class DDPG:
         self.soft_update(self.actor, self.target_actor)
         self.soft_update(self.critic, self.target_critic)
 
+        # Returned as detached tensors (no .item() here): .item() forces a GPU sync, so the caller
+        # only converts them when it actually logs. q_mean = mean Q of the actor's actions.
+        return {
+            "critic_loss": critic_loss.detach(),
+            "actor_loss": actor_loss.detach(),
+            "q_mean": -actor_loss.detach(),
+        }
+
     def compute_loss_actor(self, batch):
         # we have to put -, because we use adam that minimize, since we want to maximize the reward, we minimize the negative (is the same thing)
         return -self.critic(batch[0],self.actor(batch[0])).mean()
@@ -137,6 +147,26 @@ class DDPG:
             # this does tp * (1-0.005) + p * 0.005
             tp.mul_(1 - tau).add_(tau * p)
 
+    def save(self, path, step):
+        torch.save(
+            {
+                "actor": self.actor.state_dict(),
+                "critic": self.critic.state_dict(),
+                "target_actor": self.target_actor.state_dict(),
+                "target_critic": self.target_critic.state_dict(),
+                "act_optim": self.act_optim.state_dict(),
+                "cri_optim": self.cri_optim.state_dict(),
+                "step": step,
+            },
+            path
+        )
 
-if __name__ == "__main__":
-    r = ReplayBuffer(10,2,10)
+    def load(self, path):
+        ckpt = torch.load(path, map_location=self.device)
+        self.actor.load_state_dict(ckpt["actor"])
+        self.critic.load_state_dict(ckpt["critic"])
+        self.target_critic.load_state_dict(ckpt["target_critic"])
+        self.target_actor.load_state_dict(ckpt["target_actor"])
+        self.act_optim.load_state_dict(ckpt["act_optim"])
+        self.cri_optim.load_state_dict(ckpt["cri_optim"])
+        return ckpt["step"]

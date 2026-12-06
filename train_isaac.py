@@ -12,7 +12,8 @@ import gymnasium as gym
 import torch
 from torch.utils.tensorboard import SummaryWriter
 
-from ddpg import ReplayBuffer, DDPG
+# from ddpg import ReplayBuffer, DDPG
+from td3 import ReplayBuffer, TD3
 
 import isaaclab_tasks  # noqa: F401  (registers the Isaac-* tasks)
 from isaaclab.app import add_launcher_args, launch_simulation
@@ -21,15 +22,25 @@ from isaaclab_tasks.utils import resolve_task_config, setup_preset_cli
 parser = argparse.ArgumentParser()
 parser.add_argument("--task", type=str, default="Isaac-Cartpole-Direct")
 parser.add_argument("--num_envs", type=int, default=64)
-parser.add_argument("--total_steps", type=int, default=1_000_000)  # env steps (each one steps all envs)
+parser.add_argument("--total_steps", type=int, default=50_000)  # env steps (each one steps all envs)
 parser.add_argument("--seed", type=int, default=0)
 parser.add_argument("--save_step", type=int, default=1000)
 parser.add_argument("--keep_step", type=int, default=4000)
 parser.add_argument("--resume", action="store_true")
 parser.add_argument("--log_every", type=int, default=100)  # log losses every N steps (.item() syncs the GPU)
+parser.add_argument("--env_spacing", type=float, default=10)  # override the task's spacing (Cartpole: 4.0 m)
+parser.add_argument("--algo", type=str, default="td3", choices=["ddpg", "td3"])
 add_launcher_args(parser)  # adds --headless, --device, ...
 args_cli, hydra_args = setup_preset_cli(parser)
 sys.argv = [sys.argv[0]] + hydra_args
+
+if args_cli.algo == "td3":
+    from td3 import TD3 as Policy  # noqa: E402
+    net = "td3"
+else:
+    from ddpg import DDPG as Policy  # noqa: E402
+    net = "ddpg"
+
 
 
 def main():
@@ -42,6 +53,11 @@ def main():
             env_cfg.sim.device = args_cli.device
         env_cfg.seed = args_cli.seed
 
+        #Found this bug, with the default spacing (4 m) on Isaac, the pole are "stuck", so the actor was saying move, but the pole was stuck and the net wasn't learning well...
+        # How did I found it: 1 env was working corrrectly, but with more than 3 envs, some rail was overlapping with the neighbour rail, so one cart could run in the rail
+        # of the neighbour .. This is probably a bug in my build... 
+        env_cfg.scene.env_spacing = args_cli.env_spacing
+
         env = gym.make(args_cli.task, cfg=env_cfg)
         device = env.unwrapped.device
         num_envs = env.unwrapped.num_envs
@@ -49,17 +65,17 @@ def main():
         act_dim = env.unwrapped.single_action_space.shape[0]
         print(f"[INFO] task={args_cli.task} num_envs={num_envs} obs_dim={obs_dim} act_dim={act_dim} device={device}")
 
-        agent = DDPG(obs_dim, act_dim, device)
+        agent = Policy(obs_dim, act_dim, device)
         buffer = ReplayBuffer(obs_dim,act_dim,1_000_000,device)
 
         init_step = 0 
         if args_cli.resume:
             # +1: the checkpoint was saved after that step had finished
-            init_step = agent.load("/home/adminalp/Desktop/RL/ckpt/ddpg/last.pth") + 1
+            init_step = agent.load("/home/adminalp/Desktop/RL/ckpt/"+net+"/last.pth") + 1
 
         # purge_step: on resume, drops any points the old run logged after the checkpoint;
         # on a fresh run (init_step=0) it clears the previous run's curves in this folder.
-        writer = SummaryWriter(log_dir="/home/adminalp/Desktop/RL/runs/ddpg_" + args_cli.task, purge_step=init_step)
+        writer = SummaryWriter(log_dir="/home/adminalp/Desktop/RL/runs/"+net+"_" + args_cli.task, purge_step=init_step)
 
         obs, _ = env.reset()
         obs = obs["policy"]  # (num_envs, obs_dim), on GPU
@@ -68,10 +84,7 @@ def main():
 
         for step in range(init_step, args_cli.total_steps):
             with torch.no_grad():
-                if agent is None:  # placeholder: random actions
-                    act = 2 * torch.rand(num_envs, act_dim, device=device) - 1
-                else:
-                    act = agent.get_action(obs, explore=True)
+                act = agent.get_action(obs, explore=True)
 
             next_obs, rew, terminated, truncated, info = env.step(act)
             next_obs = next_obs["policy"]
@@ -103,10 +116,10 @@ def main():
             obs = next_obs
 
             if step > 0 and step % args_cli.save_step == 0:
-                agent.save("/home/adminalp/Desktop/RL/ckpt/ddpg/last.pth", step)
+                agent.save("/home/adminalp/Desktop/RL/ckpt/"+net+"/last.pth", step)
 
             if step > 0 and step % args_cli.keep_step == 0:
-                agent.save("/home/adminalp/Desktop/RL/ckpt/ddpg/" + str(step) + ".pth", step)
+                agent.save("/home/adminalp/Desktop/RL/ckpt/"+net+"/" + str(step) + ".pth", step)
 
         writer.close()
         env.close()

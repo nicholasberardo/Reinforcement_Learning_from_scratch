@@ -80,6 +80,7 @@ class TD3:
         self.total_step = 0
         self.update_rate = 2
         self.last_actor_loss = torch.tensor(0.0, device=device)
+        self.device = device
 
     @torch.no_grad()
     def get_action(self, obs, explore=True):
@@ -130,6 +131,7 @@ class TD3:
             target = rew + gamma * (1-done) * torch.min(self.target_critic_1(next_obs, clipped_act), self.target_critic_2(next_obs, clipped_act))
         return torch.mean( (self.critic_1(obs,act)-target) ** 2 + (self.critic_2(obs,act)-target) ** 2) 
 
+    @torch.no_grad()
     def soft_update(self, net: nn.Module, tar_net: nn.Module, tau=0.005):
         for p, tp in zip(net.parameters(), tar_net.parameters()):
             tp.mul_(1-tau).add_(p*tau)

@@ -2,3 +2,4 @@ ckpt/
 runs/
 __pycache__/
 *.pyc
+.venv/
